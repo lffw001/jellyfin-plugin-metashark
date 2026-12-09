@@ -47,7 +47,7 @@ namespace Jellyfin.Plugin.MetaShark.Providers
             // 覆盖所有元数据：info的Name、IndexNumber和ParentIndexNumber是从文件名解析出来的，provinceIds保留所有旧值
             // 搜索缺少的元数据：info的Name、IndexNumber和ParentIndexNumber是从当前的元数据获取，provinceIds保留所有旧值
             var fileName = Path.GetFileName(info.Path);
-            this.Log($"GetEpisodeMetadata of [name]: {info.Name} [fileName]: {fileName} number: {info.IndexNumber} ParentIndexNumber: {info.ParentIndexNumber} IsMissingEpisode: {info.IsMissingEpisode} EnableTmdb: {config.EnableTmdb}");
+            this.Log($"GetEpisodeMetadata of [name]: {info.Name} [fileName]: {fileName} number: {info.IndexNumber} ParentIndexNumber: {info.ParentIndexNumber} IsMissingEpisode: {info.IsMissingEpisode} EnableTmdb: {config.EnableTmdb} DisplayOrder: {info.SeriesDisplayOrder}");
             var result = new MetadataResult<Episode>();
 
             // Allowing this will dramatically increase scan times
@@ -80,32 +80,17 @@ namespace Jellyfin.Plugin.MetaShark.Providers
 
             if (episodeNumber is null or 0 || seasonNumber is null || string.IsNullOrEmpty(seriesTmdbId))
             {
-                this.Log("Lack meta data. episodeNumber: {0} seasonNumber: {1} seriesTmdbId:{2}", episodeNumber, seasonNumber, seriesTmdbId);
+                this.Log("缺少元数据. episodeNumber: {0} seasonNumber: {1} seriesTmdbId:{2}", episodeNumber, seasonNumber, seriesTmdbId);
                 return result;
             }
 
-            // 利用season缓存取剧集信息会更快
-            var seasonResult = await this._tmdbApi
-                .GetSeasonAsync(seriesTmdbId.ToInt(), seasonNumber.Value, info.MetadataLanguage, info.MetadataLanguage, cancellationToken)
+            var episodeResult = await this.GetEpisodeAsync(seriesTmdbId.ToInt(), seasonNumber, episodeNumber, info.SeriesDisplayOrder, info.MetadataLanguage, info.MetadataLanguage, cancellationToken)
                 .ConfigureAwait(false);
-            if (seasonResult == null || seasonResult.Episodes == null || seasonResult.Episodes.Count < episodeNumber.Value)
+            if (episodeResult == null)
             {
-                this.Log("Can‘t found episode data from tmdb. Name: {0} seriesTmdbId: {1} seasonNumber: {2} episodeNumber: {3}", info.Name, seriesTmdbId, seasonNumber, episodeNumber);
+                this.Log("找不到tmdb剧集数据. seriesTmdbId: {0} seasonNumber: {1} episodeNumber: {2} displayOrder: {3}", seriesTmdbId, seasonNumber, episodeNumber, info.SeriesDisplayOrder);
                 return result;
             }
-
-            // TODO：自动搜索匹配或识别时，判断tmdb剧集信息数目和视频是否一致，不一致不处理（现在通过IsAutomated判断不太准确）
-            // if (info.IsAutomated)
-            // {
-            //     var videoFilesCount = this.GetVideoFileCount(Path.GetDirectoryName(info.Path));
-            //     if (videoFilesCount > 0 && seasonResult.Episodes.Count != videoFilesCount)
-            //     {
-            //         this.Log("Tmdb episode number not match. Name: {0} tmdb episode count: {1} video files count: {2}", info.Name, seasonResult.Episodes.Count, videoFilesCount);
-            //         return result;
-            //     }
-            // }
-
-            var episodeResult = seasonResult.Episodes[episodeNumber.Value - 1];
 
             result.HasMetadata = true;
             result.QueriedById = true;
@@ -128,6 +113,29 @@ namespace Jellyfin.Plugin.MetaShark.Providers
             item.Name = episodeResult.Name;
             item.Overview = episodeResult.Overview;
             item.CommunityRating = (float)System.Math.Round(episodeResult.VoteAverage, 1);
+
+            // 获取单集 imdb id（TMDB 外部 ID 轻量端点，用于写入 NFO 的 <imdbid>）
+            if (episodeResult.SeasonNumber >= 0 && episodeResult.EpisodeNumber > 0)
+            {
+                try
+                {
+                    var ids = await this._tmdbApi.GetEpisodeExternalIdsAsync(
+                        seriesTmdbId.ToInt(),
+                        episodeResult.SeasonNumber,
+                        episodeResult.EpisodeNumber,
+                        cancellationToken).ConfigureAwait(false);
+                    var imdbId = ids?.ImdbId;
+                    if (!string.IsNullOrEmpty(imdbId))
+                    {
+                        item.SetProviderId(MetadataProvider.Imdb, imdbId);
+                        this.Log("Set episode imdb id: {0} (season: {1} episode: {2})", imdbId, episodeResult.SeasonNumber, episodeResult.EpisodeNumber);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    this.Log("获取单集 imdb id 失败. error: {0}", ex.Message);
+                }
+            }
 
             result.Item = item;
 
@@ -174,11 +182,37 @@ namespace Jellyfin.Plugin.MetaShark.Providers
             // 从季文件夹名称猜出 season number
             // 没有 season 级目录或部分特殊不规范命名，会变成虚拟季，ParentIndexNumber 默认设为 1
             // https://github.com/jellyfin/jellyfin/blob/926470829d91d93b4c0b22c5b8b89a791abbb434/Emby.Server.Implementations/Library/LibraryManager.cs#L2626
+            // 从 10.10.7 开始 jellyfin 去掉了虚拟季默认为 1 的处理，需要我们自己修正
+            // https://github.com/jellyfin/jellyfin/commit/72911501d34a1da4333f731e1f24169c21248f54 
             var isVirtualSeason = this.IsVirtualSeason(info);
             var seasonFolderPath = this.GetOriginalSeasonPath(info);
-            if (info.ParentIndexNumber is null or 1 && isVirtualSeason && seasonFolderPath != null)
+            if (info.ParentIndexNumber is null or 1 && isVirtualSeason)
             {
-                var guestSeasonNumber = this.GuessSeasonNumberByDirectoryName(seasonFolderPath);
+                if (seasonFolderPath != null)
+                {
+                    var guestSeasonNumber = this.GuessSeasonNumberByDirectoryName(seasonFolderPath);
+                    if (guestSeasonNumber.HasValue && guestSeasonNumber != info.ParentIndexNumber)
+                    {
+                        this.Log("FixSeasonNumber by season path. old: {0} new: {1}", info.ParentIndexNumber, guestSeasonNumber);
+                        info.ParentIndexNumber = guestSeasonNumber;
+                    }
+                }
+                else
+                {
+                    this.Log("FixSeasonNumber by virtual season. old: {0} new: {1}", info.ParentIndexNumber, 1);
+                    info.ParentIndexNumber = 1;
+                }
+            }
+
+            // 修正 season number
+            // TODO: 10.11有时特殊剧集名如【再与天比高SUPER双语版.E04（国语有删减）.mp4】不传ParentIndexNumber，原因不明
+            if (info.ParentIndexNumber is null && !isVirtualSeason && !string.IsNullOrEmpty(seasonFolderPath))
+            {
+                var guestSeasonNumber = this._libraryManager.GetSeasonNumberFromPath(seasonFolderPath, null);
+                if (!guestSeasonNumber.HasValue)
+                {
+                    guestSeasonNumber = this.GuessSeasonNumberByDirectoryName(seasonFolderPath);
+                }
                 if (guestSeasonNumber.HasValue && guestSeasonNumber != info.ParentIndexNumber)
                 {
                     this.Log("FixSeasonNumber by season path. old: {0} new: {1}", info.ParentIndexNumber, guestSeasonNumber);

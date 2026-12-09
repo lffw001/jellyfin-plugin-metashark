@@ -109,6 +109,22 @@ namespace Jellyfin.Plugin.MetaShark.Test
         }
 
         [TestMethod]
+        public void TestMovieParseWhenTitleEndsWithNumber()
+        {
+            var fileName = "Assassin in Red 2 (2023)";
+            var parseResult = NameParser.Parse(fileName);
+            Assert.IsFalse(string.IsNullOrWhiteSpace(parseResult.Name));
+            Assert.IsTrue(parseResult.Name.StartsWith("Assassin in Red", StringComparison.Ordinal));
+            Assert.AreEqual(parseResult.Year, 2023);
+
+            fileName = "Pegasus 3 (2026)";
+            parseResult = NameParser.Parse(fileName);
+            Assert.IsFalse(string.IsNullOrWhiteSpace(parseResult.Name));
+            Assert.IsTrue(parseResult.Name.StartsWith("Pegasus", StringComparison.Ordinal));
+            Assert.AreEqual(parseResult.Year, 2026);
+        }
+
+        [TestMethod]
         public void TestTVSeriesParse()
         {
             // 混合中英文
@@ -187,6 +203,12 @@ namespace Jellyfin.Plugin.MetaShark.Test
             Assert.AreEqual(parseResult.Name, "New World");
             Assert.AreEqual(parseResult.Year, 2013);
 
+            fileName = "琅琊榜 全54集 List of Langya 2015 EP49 4K WEB-DL H265 AAC-.mp4";
+            parseResult = NameParser.Parse(fileName);
+            Assert.AreEqual(parseResult.Name, "琅琊榜 全54集 List of Langya");
+            Assert.AreEqual(parseResult.Year, 2015);
+            Assert.AreEqual(parseResult.IndexNumber, 49);
+
             // 只英文 S01E01
             fileName = "She-Hulk.Attorney.At.Law.S01E01.1080p.WEBRip.x265-RARBG";
             parseResult = NameParser.ParseEpisode(fileName);
@@ -231,6 +253,13 @@ namespace Jellyfin.Plugin.MetaShark.Test
 
 
             // anime
+            fileName = "Shigurui.TV.2007.EP01.BDRip.1920x1080.h264.AC3 5.1ch.2Audio";
+            parseResult = NameParser.ParseEpisode(fileName);
+            Assert.AreEqual(parseResult.Name, "Shigurui TV");
+            Assert.AreEqual(parseResult.ParentIndexNumber, null);
+            Assert.AreEqual(parseResult.IndexNumber, 1);
+            Assert.AreEqual(parseResult.IsExtra, false);
+
             fileName = "[YYDM-11FANS][THERMAE_ROMAE][02][BDRIP][720P][X264-10bit_AAC][7FF2269F]";
             parseResult = NameParser.ParseEpisode(fileName);
             Assert.AreEqual(parseResult.Name, "THERMAE ROMAE");
@@ -262,6 +291,12 @@ namespace Jellyfin.Plugin.MetaShark.Test
             Assert.AreEqual(parseResult.ParentIndexNumber, null);
             Assert.AreEqual(parseResult.IndexNumber, 1);
 
+            fileName = "[980225][GREEN BUNNY] A KITE VOL.1.mkv";
+            parseResult = NameParser.ParseEpisode(fileName);
+            Assert.AreEqual(parseResult.Name, "A KITE");
+            Assert.AreEqual(parseResult.ParentIndexNumber, null);
+            Assert.AreEqual(parseResult.IndexNumber, 1);
+
             // anime特典
             fileName = "[KissSub][Steins;Gate][SP][GB_BIG5_JP][BDrip][1080P][HEVC] 边界曲面的缺失之环";
             parseResult = NameParser.ParseEpisode(fileName);
@@ -278,7 +313,7 @@ namespace Jellyfin.Plugin.MetaShark.Test
         [TestMethod]
         public void TestCheckExtra()
         {
-            var fileName = "A.Fight.for.Justice.S01E01.2024.2160p.IQ.WEB-DL.AAC.H265-Sunshine.mkv";
+            var fileName = "[VCB-Studio] Spice and Wolf [CM02][Ma10p_1080p][x265_flac]";
             var parseResult = NameParser.Parse(fileName);
             Assert.IsTrue(parseResult.IsExtra);
 

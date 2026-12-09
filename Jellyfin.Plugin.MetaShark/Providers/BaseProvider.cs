@@ -52,8 +52,9 @@ namespace Jellyfin.Plugin.MetaShark.Providers
         protected readonly IHttpContextAccessor _httpContextAccessor;
 
         protected Regex regMetaSourcePrefix = new Regex(@"^\[.+\]", RegexOptions.Compiled);
-        protected Regex regSeasonNameSuffix = new Regex(@"\s第[0-9一二三四五六七八九十]+?季$|\sSeason\s\d+?$|(?<![0-9a-zA-Z])\d$", RegexOptions.Compiled);
+        protected Regex regSeasonNameSuffix = new Regex(@"\s第[0-9一二三四五六七八九十]+?季$|\sSeason\s\d+?$", RegexOptions.Compiled | RegexOptions.IgnoreCase);
         protected Regex regDoubanIdAttribute = new Regex(@"\[(?:douban|doubanid)-(\d+?)\]", RegexOptions.Compiled);
+        protected Regex regTmdbIdAttribute = new Regex(@"\[(?:tmdb|tmdbid)-(\d+?)\]", RegexOptions.Compiled);
 
         protected PluginConfiguration config
         {
@@ -73,6 +74,51 @@ namespace Jellyfin.Plugin.MetaShark.Providers
             this._logger = logger;
             this._httpClientFactory = httpClientFactory;
             this._httpContextAccessor = httpContextAccessor;
+        }
+
+        protected async Task<TMDbLib.Objects.Search.TvSeasonEpisode?> GetEpisodeAsync(int seriesTmdbId, int? seasonNumber, int? episodeNumber, string displayOrder, string? language, string? imageLanguages, CancellationToken cancellationToken)
+        {
+            // 根据剧集组获取对应的剧集信息
+            if (!string.IsNullOrWhiteSpace(displayOrder))
+            {
+                var group = await this._tmdbApi.GetSeriesGroupAsync(seriesTmdbId, displayOrder, language, imageLanguages, cancellationToken).ConfigureAwait(false);
+                if (group != null)
+                {
+                    var season = group.Groups.Find(s => s.Order == seasonNumber);
+                    // Episode order starts at 0
+                    var ep = season?.Episodes.Find(e => e.Order == episodeNumber - 1);
+                    if (ep is not null)
+                    {
+                        // 利用season缓存取剧集信息会更快
+                        var result = await this._tmdbApi
+                            .GetSeasonAsync(seriesTmdbId, ep.SeasonNumber, language, imageLanguages, cancellationToken)
+                            .ConfigureAwait(false);
+                        if (result == null || result.Episodes == null)
+                        {
+                            return null;
+                        }
+                        if (ep.EpisodeNumber > result.Episodes.Count)
+                        {
+                            return null;
+                        }
+                        return result.Episodes[ep.EpisodeNumber - 1];
+                    }
+                }
+            }
+
+            // 利用season缓存取剧集信息会更快
+            var seasonResult = await this._tmdbApi
+                .GetSeasonAsync(seriesTmdbId, seasonNumber.Value, language, imageLanguages, cancellationToken)
+                .ConfigureAwait(false);
+            if (seasonResult == null || seasonResult.Episodes == null)
+            {
+                return null;
+            }
+            if (episodeNumber.Value > seasonResult.Episodes.Count)
+            {
+                return null;
+            }
+            return seasonResult.Episodes[episodeNumber.Value - 1];
         }
 
         /// <inheritdoc />
@@ -112,10 +158,9 @@ namespace Jellyfin.Plugin.MetaShark.Providers
         {
             var fileName = GetOriginalFileName(info);
             // 从文件名属性格式获取，如[douban-12345]或[doubanid-12345]
-            var doubanId = this.regDoubanIdAttribute.FirstMatchGroup(fileName);
+            var doubanId = this.GetDoubanIdByFileNameAttribute(fileName);
             if (!string.IsNullOrWhiteSpace(doubanId))
             {
-                this.Log($"Found douban [id] by attr: {doubanId}");
                 return doubanId;
             }
             var parseResult = NameParser.Parse(fileName);
@@ -136,6 +181,12 @@ namespace Jellyfin.Plugin.MetaShark.Providers
                     if (item != null)
                     {
                         this.Log($"Found douban [id]: {item.Name}({item.Sid}) (suggest)");
+                        return item.Sid;
+                    }
+                    item = SelectSameNameWithinOneYear(result, searchName, info.Year.Value, null);
+                    if (item != null)
+                    {
+                        this.Log($"Found douban [id]: {item.Name}({item.Sid}) (suggest, year ±1)");
                         return item.Sid;
                     }
                     item = result.Where(x => x.Year == info.Year).FirstOrDefault();
@@ -160,11 +211,17 @@ namespace Jellyfin.Plugin.MetaShark.Providers
                     this.Log($"Found douban [id]: {item.Name}({item.Sid})");
                     return item.Sid;
                 }
-                else
+
+                // 影展/点映跨年时，豆瓣年份可能与文件名差1年：仅在片名完全相同时放宽到±1年（见 issue #136）
+                item = SelectSameNameWithinOneYear(result, searchName, info.Year.Value, cat);
+                if (item != null)
                 {
-                    // TODO: 有年份找不到，直接返回，由其他插件接手查找（还是返回第一个好？？？？）
-                    return null;
+                    this.Log($"Found douban [id]: {item.Name}({item.Sid}) (year ±1)");
+                    return item.Sid;
                 }
+
+                // TODO: 有年份找不到，直接返回，由其他插件接手查找（还是返回第一个好？？？？）
+                return null;
             }
 
             //// 不存在年份，计算相似度，返回相似度大于0.8的第一个（可能出现冷门资源名称更相同的情况。。。）
@@ -184,6 +241,25 @@ namespace Jellyfin.Plugin.MetaShark.Providers
             }
 
             return null;
+        }
+
+        /// <summary>
+        /// 片名完全相同、年份相差不超过1年的第一个候选（精确年份的匹配由调用方先行处理）。
+        /// 用于文件名年份与豆瓣年份因影展/点映跨年而差1年的情况（见 issue #136）；差2年及以上不放宽，以区分翻拍。
+        /// </summary>
+        internal static DoubanSubject? SelectSameNameWithinOneYear(IEnumerable<DoubanSubject> candidates, string searchName, int year, string? category)
+        {
+            if (string.IsNullOrEmpty(searchName) || year <= 0)
+            {
+                return null;
+            }
+
+            return candidates.FirstOrDefault(x =>
+                !string.IsNullOrEmpty(x.Sid)
+                && x.Year > 0
+                && Math.Abs(x.Year - year) <= 1
+                && x.Name == searchName
+                && (category == null || x.Category == category));
         }
 
         public async Task<string?> GuestDoubanSeasonByYearAsync(string seriesName, int? year, int? seasonNumber, CancellationToken cancellationToken)
@@ -216,22 +292,39 @@ namespace Jellyfin.Plugin.MetaShark.Providers
 
             // 通过搜索页面查找
             var result = await this._doubanApi.SearchAsync(seriesName, cancellationToken).ConfigureAwait(false);
-            var item = result.Where(x => x.Category == "电视剧" && x.Year == year).FirstOrDefault();
-            if (item != null && !string.IsNullOrEmpty(item.Sid))
+            var item = SelectSeasonCandidateByYear(result.Where(x => x.Category == "电视剧" && x.Year == year), seasonNumber);
+            if (item != null)
             {
-                // 判断名称中是否有第X季，有的话和seasonNumber比较，用于修正多季都在同一年时，每次都是错误取第一个的情况
-                var nameIndexNumber = ParseChineseSeasonNumberByName(item.Name);
-                if (nameIndexNumber.HasValue && seasonNumber.HasValue && nameIndexNumber != seasonNumber)
-                {
-                    this.Log($"GuestDoubanSeasonByYear not found!");
-                    return null;
-                }
-
                 this.Log($"Found douban [id]: {item.Name}({item.Sid})");
                 return item.Sid;
             }
 
             this.Log($"GuestDoubanSeasonByYear not found!");
+            return null;
+        }
+
+        /// <summary>
+        /// 从同年份的电视剧候选中，按名称中的第X季与seasonNumber比较，跳过不匹配的候选，返回第一个匹配的候选。
+        /// 用于修正多季都在同一年时，每次都错误取第一个的情况（见 issue #132）。
+        /// </summary>
+        internal static DoubanSubject? SelectSeasonCandidateByYear(IEnumerable<DoubanSubject> candidates, int? seasonNumber)
+        {
+            foreach (var candidate in candidates)
+            {
+                if (string.IsNullOrEmpty(candidate.Sid))
+                {
+                    continue;
+                }
+
+                var nameIndexNumber = ParseChineseSeasonNumberByName(candidate.Name);
+                if (nameIndexNumber.HasValue && seasonNumber.HasValue && nameIndexNumber != seasonNumber)
+                {
+                    continue;
+                }
+
+                return candidate;
+            }
+
             return null;
         }
 
@@ -258,7 +351,7 @@ namespace Jellyfin.Plugin.MetaShark.Providers
 
             // 通过名称精确匹配
             var result = await this._doubanApi.SearchAsync(name, cancellationToken).ConfigureAwait(false);
-            var item = result.Where(x => x.Category == "电视剧" && x.Rating > 0 && (x.Name == seasonName || x.Name == chineseSeasonName)).FirstOrDefault();
+            var item = result.Where(x => x.Category == "电视剧" && x.Rating > 0 && IsMatchingSeasonName(x.Name, seasonName, chineseSeasonName)).FirstOrDefault();
             if (item != null && !string.IsNullOrEmpty(item.Sid))
             {
                 this.Log($"Found douban [id]: {item.Name}({item.Sid})");
@@ -268,6 +361,69 @@ namespace Jellyfin.Plugin.MetaShark.Providers
 
             this.Log($"GuestDoubanSeasonBySeasonNameAsync not found!");
             return null;
+        }
+
+        /// <summary>
+        /// 比较豆瓣名称是否匹配，忽略内部多余空白（如豆瓣标题中偶尔出现的连续空格，见 issue #132）。
+        /// </summary>
+        internal static bool IsMatchingSeasonName(string candidateName, string seasonName, string chineseSeasonName)
+        {
+            var normalizedCandidateName = NormalizeWhitespace(candidateName);
+            return normalizedCandidateName == NormalizeWhitespace(seasonName) || normalizedCandidateName == NormalizeWhitespace(chineseSeasonName);
+        }
+
+        /// <summary>
+        /// 将连续空白字符折叠为单个空格，并去除首尾空白。
+        /// </summary>
+        internal static string NormalizeWhitespace(string name)
+        {
+            return Regex.Replace(name ?? string.Empty, @"\s+", " ").Trim();
+        }
+
+        /// <summary>
+        /// 从文件名属性格式获取用户显式指定的豆瓣id，如[douban-12345]或[doubanid-12345]，用户指定值优先级最高
+        /// </summary>
+        protected string? GetDoubanIdByFileNameAttribute(string? fileName)
+        {
+            var doubanId = this.regDoubanIdAttribute.FirstMatchGroup(fileName ?? string.Empty);
+            if (!string.IsNullOrWhiteSpace(doubanId))
+            {
+                this.Log($"Found douban [id] by attr: {doubanId}");
+                return doubanId;
+            }
+
+            return null;
+        }
+
+        /// <summary>
+        /// 从文件名属性格式获取用户显式指定的tmdbId，如[tmdb-12345]或[tmdbid-12345]，用户指定值优先级最高
+        /// </summary>
+        protected string? GetTmdbIdByFileNameAttribute(string? fileName)
+        {
+            var tmdbId = this.regTmdbIdAttribute.FirstMatchGroup(fileName ?? string.Empty);
+            if (!string.IsNullOrWhiteSpace(tmdbId))
+            {
+                this.Log($"Found tmdb [id] by attr: {tmdbId}");
+                return tmdbId;
+            }
+
+            return null;
+        }
+
+        protected async Task<string?> GuestByTmdbAsync(ItemLookupInfo info, CancellationToken cancellationToken)
+        {
+            var fileName = GetOriginalFileName(info);
+            // 从文件名属性格式获取，如[tmdb-12345]或{tmdb-12345}
+            var tmdbId = this.GetTmdbIdByFileNameAttribute(fileName);
+            if (!string.IsNullOrWhiteSpace(tmdbId))
+            {
+                return tmdbId;
+            }
+            var parseResult = NameParser.Parse(fileName);
+            var searchName = !string.IsNullOrEmpty(parseResult.ChineseName) ? parseResult.ChineseName : parseResult.Name;
+            info.Year = parseResult.Year;  // 默认parser对anime年份会解析出错，以anitomy为准
+            
+            return await GuestByTmdbAsync(searchName, info.Year, info, cancellationToken).ConfigureAwait(false);
         }
 
 
@@ -436,17 +592,15 @@ namespace Jellyfin.Plugin.MetaShark.Providers
                 }
             }
 
-            // SXX 季名
-            regSeason = new Regex(@"(?<![a-z])S(\d\d?)(?![0-9a-z])", RegexOptions.Compiled | RegexOptions.IgnoreCase);
-            match = regSeason.Match(fileName);
-            if (match.Success && match.Groups.Count > 1)
+            // SXX / Season XX 季名
+            // 支持 "S01", "S1", "Season 1", "Season01", "Season_01" 等格式
+            var parentPath = Path.GetDirectoryName(path);
+            var seasonResult = Emby.Naming.TV.SeasonPathParser.Parse(path, parentPath, true, true);
+            if (seasonResult.SeasonNumber.HasValue && seasonResult.SeasonNumber > 0)
             {
-                var seasonNumber = match.Groups[1].Value.ToInt();
-                if (seasonNumber > 0)
-                {
-                    this.Log($"Found season number of filename: {fileName} seasonNumber: {seasonNumber}");
-                    return seasonNumber;
-                }
+                var seasonNumber = seasonResult.SeasonNumber.Value;
+                this.Log($"Found season number of filename: {fileName} seasonNumber: {seasonNumber}");
+                return seasonNumber;
             }
 
 
@@ -483,7 +637,7 @@ namespace Jellyfin.Plugin.MetaShark.Providers
         }
 
 
-        public int? ParseChineseSeasonNumberByName(string name)
+        public static int? ParseChineseSeasonNumberByName(string name)
         {
             var regSeason = new Regex(@"\s第([0-9零一二三四五六七八九]+?)(季|部)", RegexOptions.Compiled);
             var match = regSeason.Match(name);

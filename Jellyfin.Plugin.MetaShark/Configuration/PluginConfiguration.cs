@@ -47,6 +47,11 @@ public class PluginConfiguration : BasePluginConfiguration
     public bool EnableTmdbSearch { get; set; } = false;
 
     /// <summary>
+    /// 启用tmdb自动匹配
+    /// </summary>
+    public bool EnableTmdbMatch { get; set; } = true;
+
+    /// <summary>
     /// 启用tmdb获取背景图
     /// </summary>
     public bool EnableTmdbBackdrop { get; set; } = true;
@@ -60,6 +65,10 @@ public class PluginConfiguration : BasePluginConfiguration
     /// 是否根据电影系列自动创建合集
     /// </summary>
     public bool EnableTmdbCollection { get; set; } = true;
+    /// <summary>
+    /// 启用tmdb获取成人内容
+    /// </summary>
+    public bool EnableTmdbAdult { get; set; } = false;
     /// <summary>
     /// 是否获取tmdb分级信息
     /// </summary>

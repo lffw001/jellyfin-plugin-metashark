@@ -92,6 +92,51 @@ namespace Jellyfin.Plugin.MetaShark.Api
         }
 
         /// <summary>
+        /// Gets a movie images from the TMDb API based on its TMDb id.
+        /// </summary>
+        /// <param name="tmdbId">The movie's TMDb id.</param>
+        /// <param name="language">The movie's language.</param>
+        /// <param name="imageLanguages">A comma-separated list of image languages.</param>
+        /// <param name="cancellationToken">The cancellation token.</param>
+        /// <returns>The TMDb movie images or null if not found.</returns>
+        public async Task<ImagesWithId?> GetMovieImagesAsync(int tmdbId, string language, string imageLanguages, CancellationToken cancellationToken)
+        {
+            if (!this.IsEnable())
+            {
+                return null;
+            }
+
+            var key = $"movie-images-{tmdbId.ToString(CultureInfo.InvariantCulture)}-{language}-{imageLanguages}";
+            if (_memoryCache.TryGetValue(key, out ImagesWithId images))
+            {
+                return images;
+            }
+
+            try
+            {
+                await EnsureClientConfigAsync().ConfigureAwait(false);
+
+                images = await _tmDbClient.GetMovieImagesAsync(
+                    tmdbId,
+                    NormalizeLanguage(language),
+                    GetImageLanguagesParam(imageLanguages),
+                    cancellationToken).ConfigureAwait(false);
+
+                if (images != null)
+                {
+                    _memoryCache.Set(key, images, TimeSpan.FromHours(CacheDurationInHours));
+                }
+
+                return images;
+            }
+            catch (Exception ex)
+            {
+                this._logger.LogError(ex, ex.Message);
+                return null;
+            }
+        }
+
+        /// <summary>
         /// Gets a collection from the TMDb API based on its TMDb id.
         /// </summary>
         /// <param name="tmdbId">The collection's TMDb id.</param>
@@ -153,7 +198,7 @@ namespace Jellyfin.Plugin.MetaShark.Api
                     tmdbId,
                     language: NormalizeLanguage(language),
                     includeImageLanguage: GetImageLanguagesParam(imageLanguages),
-                    extraMethods: TvShowMethods.Credits | TvShowMethods.Images | TvShowMethods.Keywords | TvShowMethods.ExternalIds | TvShowMethods.Videos | TvShowMethods.ContentRatings,
+                    extraMethods: TvShowMethods.Credits | TvShowMethods.Images | TvShowMethods.Keywords | TvShowMethods.ExternalIds | TvShowMethods.Videos | TvShowMethods.ContentRatings | TvShowMethods.EpisodeGroups,
                     cancellationToken: cancellationToken).ConfigureAwait(false);
 
                 if (series != null)
@@ -162,6 +207,110 @@ namespace Jellyfin.Plugin.MetaShark.Api
                 }
 
                 return series;
+            }
+            catch (Exception ex)
+            {
+                this._logger.LogError(ex, ex.Message);
+                return null;
+            }
+        }
+
+        /// <summary>
+        /// Gets a tv show images from the TMDb API based on its TMDb id.
+        /// </summary>
+        /// <param name="tmdbId">The tv show's TMDb id.</param>
+        /// <param name="language">The tv show's language.</param>
+        /// <param name="imageLanguages">A comma-separated list of image languages.</param>
+        /// <param name="cancellationToken">The cancellation token.</param>
+        /// <returns>The TMDb tv show images or null if not found.</returns>
+        public async Task<ImagesWithId?> GetSeriesImagesAsync(int tmdbId, string language, string imageLanguages, CancellationToken cancellationToken)
+        {
+            if (!this.IsEnable())
+            {
+                return null;
+            }
+
+            var key = $"series-images-{tmdbId.ToString(CultureInfo.InvariantCulture)}-{language}-{imageLanguages}";
+            if (_memoryCache.TryGetValue(key, out ImagesWithId images))
+            {
+                return images;
+            }
+
+            try
+            {
+                await EnsureClientConfigAsync().ConfigureAwait(false);
+
+                images = await _tmDbClient.GetTvShowImagesAsync(
+                    tmdbId,
+                    NormalizeLanguage(language),
+                    GetImageLanguagesParam(imageLanguages),
+                    cancellationToken).ConfigureAwait(false);
+
+                if (images != null)
+                {
+                    _memoryCache.Set(key, images, TimeSpan.FromHours(CacheDurationInHours));
+                }
+
+                return images;
+            }
+            catch (Exception ex)
+            {
+                this._logger.LogError(ex, ex.Message);
+                return null;
+            }
+        }
+
+        public async Task<TvGroupCollection?> GetSeriesGroupAsync(int tvShowId, string displayOrder, string? language, string? imageLanguages, CancellationToken cancellationToken)
+        {
+            if (!this.IsEnable())
+            {
+                return null;
+            }
+
+            TvGroupType? groupType =
+                string.Equals(displayOrder, "originalAirDate", StringComparison.Ordinal) ? TvGroupType.OriginalAirDate :
+                string.Equals(displayOrder, "absolute", StringComparison.Ordinal) ? TvGroupType.Absolute :
+                string.Equals(displayOrder, "dvd", StringComparison.Ordinal) ? TvGroupType.DVD :
+                string.Equals(displayOrder, "digital", StringComparison.Ordinal) ? TvGroupType.Digital :
+                string.Equals(displayOrder, "storyArc", StringComparison.Ordinal) ? TvGroupType.StoryArc :
+                string.Equals(displayOrder, "production", StringComparison.Ordinal) ? TvGroupType.Production :
+                string.Equals(displayOrder, "tv", StringComparison.Ordinal) ? TvGroupType.TV :
+                null;
+
+            if (groupType is null)
+            {
+                return null;
+            }
+
+            var key = $"group-{tvShowId.ToString(CultureInfo.InvariantCulture)}-{displayOrder}-{language}";
+            if (_memoryCache.TryGetValue(key, out TvGroupCollection? group))
+            {
+                return group;
+            }
+
+            try
+            {
+                await EnsureClientConfigAsync().ConfigureAwait(false);
+
+                var series = await GetSeriesAsync(tvShowId, language, imageLanguages, cancellationToken).ConfigureAwait(false);
+                var episodeGroupId = series?.EpisodeGroups.Results.Find(g => g.Type == groupType)?.Id;
+
+                if (episodeGroupId is null)
+                {
+                    return null;
+                }
+
+                group = await _tmDbClient.GetTvEpisodeGroupsAsync(
+                    episodeGroupId,
+                    language: NormalizeLanguage(language),
+                    cancellationToken: cancellationToken).ConfigureAwait(false);
+
+                if (group is not null)
+                {
+                    _memoryCache.Set(key, group, TimeSpan.FromHours(CacheDurationInHours));
+                }
+
+                return group;
             }
             catch (Exception ex)
             {
@@ -261,6 +410,58 @@ namespace Jellyfin.Plugin.MetaShark.Api
             }
             catch (Exception ex)
             {
+                this._logger.LogError(ex, ex.Message);
+                return null;
+            }
+        }
+
+        /// <summary>
+        /// Gets the external ids (e.g. imdb id) of a single tv episode from the lightweight external_ids endpoint.
+        /// </summary>
+        /// <param name="tvShowId">The tv show's TMDb id.</param>
+        /// <param name="seasonNumber">The season number.</param>
+        /// <param name="episodeNumber">The episode number.</param>
+        /// <param name="cancellationToken">The cancellation token.</param>
+        /// <returns>The external ids of the episode or null if not found.</returns>
+        public async Task<ExternalIdsTvEpisode?> GetEpisodeExternalIdsAsync(int tvShowId, int seasonNumber, int episodeNumber, CancellationToken cancellationToken)
+        {
+            if (!this.IsEnable())
+            {
+                return null;
+            }
+
+            var key = $"episode-externalids-{tvShowId.ToString(CultureInfo.InvariantCulture)}-s{seasonNumber.ToString(CultureInfo.InvariantCulture)}e{episodeNumber.ToString(CultureInfo.InvariantCulture)}";
+            if (_memoryCache.TryGetValue(key, out ExternalIdsTvEpisode? ids))
+            {
+                return ids;
+            }
+
+            try
+            {
+                await EnsureClientConfigAsync().ConfigureAwait(false);
+
+                ids = await _tmDbClient.GetTvEpisodeExternalIdsAsync(
+                    tvShowId,
+                    seasonNumber,
+                    episodeNumber,
+                    cancellationToken).ConfigureAwait(false);
+
+                if (ids != null)
+                {
+                    _memoryCache.Set(key, ids, TimeSpan.FromHours(CacheDurationInHours));
+                }
+                else
+                {
+                    // 多数单集没有 imdb id，缓存空结果避免扫描时频繁重发请求
+                    _memoryCache.Set(key, (ExternalIdsTvEpisode?)null, TimeSpan.FromSeconds(30));
+                }
+
+                return ids;
+            }
+            catch (Exception ex)
+            {
+                // 网络异常时也缓存一下，避免对同一集反复请求
+                _memoryCache.Set(key, (ExternalIdsTvEpisode?)null, TimeSpan.FromSeconds(30));
                 this._logger.LogError(ex, ex.Message);
                 return null;
             }
@@ -383,7 +584,7 @@ namespace Jellyfin.Plugin.MetaShark.Api
                 await EnsureClientConfigAsync().ConfigureAwait(false);
 
                 var searchResults = await _tmDbClient
-                    .SearchTvShowAsync(name, NormalizeLanguage(language), cancellationToken: cancellationToken)
+                    .SearchTvShowAsync(name, NormalizeLanguage(language), includeAdult: Plugin.Instance.Configuration.EnableTmdbAdult, cancellationToken: cancellationToken)
                     .ConfigureAwait(false);
 
                 if (searchResults.Results.Count > 0)
@@ -423,7 +624,7 @@ namespace Jellyfin.Plugin.MetaShark.Api
                 await EnsureClientConfigAsync().ConfigureAwait(false);
 
                 var searchResults = await _tmDbClient
-                    .SearchPersonAsync(name, cancellationToken: cancellationToken)
+                    .SearchPersonAsync(name, includeAdult: Plugin.Instance.Configuration.EnableTmdbAdult, cancellationToken: cancellationToken)
                     .ConfigureAwait(false);
 
                 if (searchResults.Results.Count > 0)
@@ -478,7 +679,7 @@ namespace Jellyfin.Plugin.MetaShark.Api
                 await EnsureClientConfigAsync().ConfigureAwait(false);
 
                 var searchResults = await _tmDbClient
-                    .SearchMovieAsync(name, NormalizeLanguage(language), year: year, cancellationToken: cancellationToken)
+                    .SearchMovieAsync(name, NormalizeLanguage(language), includeAdult: Plugin.Instance.Configuration.EnableTmdbAdult, year: year, cancellationToken: cancellationToken)
                     .ConfigureAwait(false);
 
                 if (searchResults.Results.Count > 0)

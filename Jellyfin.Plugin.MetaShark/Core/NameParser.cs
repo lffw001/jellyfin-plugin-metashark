@@ -33,8 +33,17 @@ namespace Jellyfin.Plugin.MetaShark.Core
             fileName = NormalizeFileName(fileName);
 
             var parseResult = new ParseNameResult();
-            var anitomyResult = AnitomySharp.AnitomySharp.Parse(fileName);
             var isAnime = IsAnime(fileName);
+            parseResult.IsAnime = isAnime;
+            IEnumerable<AnitomySharp.Element> anitomyResult = Array.Empty<AnitomySharp.Element>();
+            try
+            {
+                anitomyResult = AnitomySharp.AnitomySharp.Parse(fileName);
+            }
+            catch (Exception)
+            {
+                return ParseMovieByDefault(fileName);
+            }
             foreach (var item in anitomyResult)
             {
                 switch (item.Category)
@@ -115,6 +124,16 @@ namespace Jellyfin.Plugin.MetaShark.Core
                 if (nativeParseResult.Year != null)
                 {
                     parseResult = nativeParseResult;
+                }
+            }
+
+            // 假如 Anitomy 解析不到集数，尝试从 volume 中获取
+            if (parseResult.IndexNumber is null && isEpisode)
+            {
+                var volume = anitomyResult?.FirstOrDefault(e => e.Category == AnitomySharp.Element.ElementCategory.ElementVolumeNumber);
+                if (volume != null && volume.Value.ToInt() > 0)
+                {
+                    parseResult.IndexNumber = volume.Value.ToInt();
                 }
             }
 
